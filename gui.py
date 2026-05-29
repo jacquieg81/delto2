@@ -27,19 +27,37 @@ ZERO_TARGETS = {
     i: 0 for i in range(1, 13)
 }
 
-CLOSED_TARGETS = {
-    1:0,   2:0,   3:1200, 4:250,
-    5:-600,6:0,   7:1200, 8:250,
-    9:600, 10:0, 11:1200,12:250
+STANDARD_CLOSED_TARGETS = {
+    1:0,   2:0,   3:600, 4:800,
+    5:-600,6:0,   7:600, 8:800,
+    9:600, 10:0, 11:600,12:800
 }
 
-OPEN_TARGETS = CLOSED_TARGETS.copy()
+ZERO_FIXED_CLOSED_TARGETS = STANDARD_CLOSED_TARGETS.copy()
+ZERO_FIXED_CLOSED_TARGETS[5] = 0
+ZERO_FIXED_CLOSED_TARGETS[9] = 0
+ZERO_FIXED_CLOSED_TARGETS[6] = 45
+ZERO_FIXED_CLOSED_TARGETS[10] = -45
 
-for m in [3,7,11]:
-    OPEN_TARGETS[m] -= 250
+def build_open_targets(closed_targets):
 
-for m in [4,8,12]:
-    OPEN_TARGETS[m] -= 150
+    open_targets = closed_targets.copy()
+
+    for m in [3,7,11]:
+        open_targets[m] -= 250
+
+    for m in [4,8,12]:
+        open_targets[m] -= 150
+
+    return open_targets
+
+STANDARD_OPEN_TARGETS = build_open_targets(
+    STANDARD_CLOSED_TARGETS
+)
+
+ZERO_FIXED_OPEN_TARGETS = build_open_targets(
+    ZERO_FIXED_CLOSED_TARGETS
+)
 
 # =========================
 # CRC
@@ -148,6 +166,14 @@ class GripperController:
 
         self.target_force = 20.0
 
+        self.close_profile = "standard"
+        self.close_targets = (
+            STANDARD_CLOSED_TARGETS.copy()
+        )
+        self.open_targets = (
+            STANDARD_OPEN_TARGETS.copy()
+        )
+
         self.hold_time = 0.0
 
         self.release_triggered = False
@@ -198,6 +224,30 @@ class GripperController:
         self.target_force = float(force)
 
         print(f"Target force -> {self.target_force}")
+
+    def set_close_profile(self, profile):
+
+        if profile == "zero_fixed":
+
+            self.close_profile = profile
+            self.close_targets = (
+                ZERO_FIXED_CLOSED_TARGETS.copy()
+            )
+            self.open_targets = (
+                ZERO_FIXED_OPEN_TARGETS.copy()
+            )
+
+        else:
+
+            self.close_profile = "standard"
+            self.close_targets = (
+                STANDARD_CLOSED_TARGETS.copy()
+            )
+            self.open_targets = (
+                STANDARD_OPEN_TARGETS.copy()
+            )
+
+        print(f"Close profile -> {self.close_profile}")
 
     # =========================
     # MODE
@@ -286,7 +336,7 @@ class GripperController:
         for m in base_joints:
 
             if abs(
-                CLOSED_TARGETS[m]
+                self.close_targets[m]
                 - self.pos[m]
             ) > BASE_THRESH:
 
@@ -302,7 +352,7 @@ class GripperController:
         for m in distal_joints:
 
             if abs(
-                CLOSED_TARGETS[m]
+                self.close_targets[m]
                 - self.pos[m]
             ) > DIST_THRESH:
 
@@ -387,7 +437,7 @@ class GripperController:
                     self.status = "APPROACH"
 
                     duties = self.pd_control(
-                        CLOSED_TARGETS,
+                        self.close_targets,
                         dt
                     )
 
@@ -420,7 +470,7 @@ class GripperController:
                     contact_detected = False
 
                     duties = self.pd_control(
-                        CLOSED_TARGETS,
+                        self.close_targets,
                         dt
                     )
 
@@ -480,7 +530,7 @@ class GripperController:
                     )
 
                     duties = self.pd_control(
-                        CLOSED_TARGETS,
+                        self.close_targets,
                         dt
                     )
 
@@ -566,7 +616,7 @@ class GripperController:
                     self.status = "RELEASE"
 
                     duties = self.pd_control(
-                        OPEN_TARGETS,
+                        self.open_targets,
                         dt
                     )
 
@@ -592,7 +642,7 @@ class GripperController:
                     for m in [3,4,7,8,11,12]:
 
                         if abs(
-                            OPEN_TARGETS[m]
+                            self.open_targets[m]
                             - self.pos[m]
                         ) > 100:
 
@@ -613,7 +663,7 @@ class GripperController:
                     self.status = "OPEN"
 
                     duties = self.pd_control(
-                        OPEN_TARGETS,
+                        self.open_targets,
                         dt
                     )
 
@@ -689,6 +739,7 @@ def update_status():
     status_var.set(
         f"MODE: {controller.mode}\n"
         f"PHASE: {controller.phase}\n"
+        f"CLOSE: {controller.close_profile}\n"
         f"STATUS: {controller.status}"
     )
 
@@ -721,6 +772,30 @@ def close_pressed():
 
     controller.set_mode("handover")
 
+close_profile_var = tk.StringVar()
+
+def refresh_close_profile_label():
+
+    if controller.close_profile == "zero_fixed":
+
+        close_profile_var.set("CLOSE PRESET: ZERO FIXED")
+
+    else:
+
+        close_profile_var.set("CLOSE PRESET: STANDARD")
+
+def toggle_close_profile():
+
+    if controller.close_profile == "zero_fixed":
+
+        controller.set_close_profile("standard")
+
+    else:
+
+        controller.set_close_profile("zero_fixed")
+
+    refresh_close_profile_label()
+
 def open_pressed():
 
     controller.set_mode("open")
@@ -752,6 +827,16 @@ btn_close = ttk.Button(
 )
 
 btn_close.pack(pady=10)
+
+refresh_close_profile_label()
+
+btn_close_profile = ttk.Button(
+    root,
+    textvariable=close_profile_var,
+    command=toggle_close_profile
+)
+
+btn_close_profile.pack(pady=10)
 
 btn_open = ttk.Button(
     root,
