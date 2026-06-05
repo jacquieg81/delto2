@@ -2,10 +2,10 @@ import socket
 import struct
 import threading
 import time
+from collections import deque
 import tkinter as tk
 from tkinter import ttk
 import numpy as np
-import roslibpy
 
 HOST = "169.254.186.72"
 PORT = 10000
@@ -27,6 +27,20 @@ CLOSE_SYNC_GROUPS = {
 }
 
 CONTROL_DT = 0.02
+
+FT_RELEASE_FORCE_THRESH = 0.15
+FT_RELEASE_SLOPE_THRESH = 0.0
+FT_RELEASE_CONFIRM_SAMPLES = 3
+FT_RELEASE_WINDOW_SAMPLES = 5
+FT_RELEASE_STATIONARY_VEL_THRESH = 5.0
+FT_RELEASE_SETTLE_TIME = 1.5
+FT_MONITOR_GRIP_SCALE = 0.10
+FT_OPEN_FORCE_GAIN = 0.30
+FT_MONITOR_PRINT_INTERVAL = 0.25
+FT_MONITOR_DELTA_THRESH = 0.01
+FT_RELEASE_STATIC_THRESH = 0.5
+FT_RELEASE_ALLOW_BOTH_SIGNS = True
+FT_RELEASE_POS_OPEN_THRESH = 1.0
 
 KT = 0.98 / 1000.0
 
@@ -155,28 +169,39 @@ def parse(data):
 class GripperController:
 
     def __init__(self):
-
-        self.ros_client = None
-        self.joint_state_topic = None
         self.ros_ready = False
 
         try:
 
-            self.ros_client = roslibpy.Ros(
-                host='localhost',
-                port=9090
+            import rclpy
+            from rclpy.node import Node
+            from rclpy.executors import SingleThreadedExecutor
+            from sensor_msgs.msg import JointState
+            from geometry_msgs.msg import WrenchStamped
+
+            rclpy.init()
+
+            self._rclpy = rclpy
+            self._ros_node = Node('biasing_publisher')
+            self._joint_pub = self._ros_node.create_publisher(JointState, 'gripper/joint_states', 10)
+            self._ft_sub = self._ros_node.create_subscription(
+                WrenchStamped,
+                'ft_data',
+                self._ft_cb,
+                10
             )
-            self.joint_state_topic = roslibpy.Topic(
-                self.ros_client,
-                'gripper/joint_states',
-                'sensor_msgs/JointState'
-            )
-            self.ros_client.run()
+            self._ros_executor = SingleThreadedExecutor()
+            self._ros_executor.add_node(self._ros_node)
+            self._ros_thread = threading.Thread(target=self._ros_executor.spin, daemon=True)
+            self._ros_thread.start()
+
+            self.JointStateMsg = JointState
+            self.WrenchStampedMsg = WrenchStamped
             self.ros_ready = True
 
         except Exception as e:
 
-            print(f"ROS bridge unavailable: {e}")
+            print(f"ROS2 unavailable: {e}")
 
         self.sock = None
 
@@ -196,6 +221,16 @@ class GripperController:
         self.prev_err = {i:0 for i in range(1,13)}
 
         self.prev_time = time.time()
+
+        self.ft_z = 0.0
+        self.ft_prev_z = 0.0
+        self.ft_bias_z = 0.0
+        self.ft_bias_ready = False
+        self.ft_release_count = 0
+        self.release_open_progress = 0.0
+        self.ft_z_window = deque(maxlen=FT_RELEASE_WINDOW_SAMPLES)
+        self.ft_monitor_last_print_time = 0.0
+        self.ft_monitor_last_rel_z = None
 
         self.joint_names = [
             'F1M1', 'F1M2', 'F1M3', 'F1M4',
@@ -240,7 +275,21 @@ class GripperController:
 
         try:
 
+            self.status = "CONNECTING..."
+
+            if self.sock is not None:
+
+                try:
+
+                    self.sock.close()
+
+                except:
+
+                    pass
+
             self.sock = socket.socket()
+
+            self.sock.settimeout(5)
 
             self.sock.connect((HOST, PORT))
 
@@ -255,6 +304,20 @@ class GripperController:
         except Exception as e:
 
             self.status = f"CONNECT FAILED: {e}"
+
+            self.connected = False
+
+            if self.sock is not None:
+
+                try:
+
+                    self.sock.close()
+
+                except:
+
+                    pass
+
+                self.sock = None
 
             print(e)
 
@@ -301,12 +364,24 @@ class GripperController:
         self.mode = mode
 
         self.release_triggered = False
+        self.release_open_progress = 0.0
 
         if mode == "zero":
             self.phase = "zero"
 
         elif mode == "handover":
             self.phase = "approach"
+
+        elif mode == "lock":
+            self.phase = "lock"
+
+            for m in range(1, 13):
+                self.prev_err[m] = 0
+
+            for m in [3, 7, 11]:
+                self.baseline_current[m] = self.cur[m]
+
+            self.force_start_time = time.time()
 
         elif mode == "open":
             self.phase = "open"
@@ -346,44 +421,45 @@ class GripperController:
         self.sock.send(build_duty(duties))
 
     # =========================
+    # FT CALLBACK
+    # =========================
+
+    def _ft_cb(self, msg):
+
+        try:
+
+            self.ft_prev_z = self.ft_z
+            self.ft_z = float(msg.wrench.force.z)
+            self.ft_z_window.append(self.ft_z)
+
+        except Exception:
+
+            pass
+
+    # =========================
     # JOINT STATE PUBLISH
     # =========================
 
     def publish_joint_state(self, velocities):
-
         if not self.ros_ready:
             return
 
         try:
 
-            stamp = time.time()
+            msg = self.JointStateMsg()
 
-            msg = {
-                'header': {
-                    'stamp': {
-                        'secs': int(stamp),
-                        'nsecs': int((stamp % 1.0) * 1e9),
-                    },
-                    'frame_id': '',
-                },
-                'name': self.joint_names,
-                'position': [
-                    float(self.pos[m])
-                    for m in range(1, 13)
-                ],
-                'velocity': [
-                    float(velocities[m])
-                    for m in range(1, 13)
-                ],
-                'effort': [
-                    float(self.cur[m])
-                    for m in range(1, 13)
-                ],
-            }
+            try:
+                msg.header.stamp = self._ros_node.get_clock().now().to_msg()
+            except Exception:
+                # fallback to time values if clock unavailable
+                pass
 
-            self.joint_state_topic.publish(
-                roslibpy.Message(msg)
-            )
+            msg.name = self.joint_names
+            msg.position = [float(self.pos[m]) for m in range(1, 13)]
+            msg.velocity = [float(velocities[m]) for m in range(1, 13)]
+            msg.effort = [float(self.cur[m]) for m in range(1, 13)]
+
+            self._joint_pub.publish(msg)
 
         except Exception as e:
 
@@ -632,6 +708,60 @@ class GripperController:
                         self.status = "APPROACH"
 
                 # =========================
+                # LOCK
+                # =========================
+
+                elif self.phase == "lock":
+
+                    self.status = "LOCK"
+
+                    duties = self.pd_control(
+                        self.close_targets,
+                        dt,
+                        kp=CLOSE_Kp,
+                        kd=CLOSE_Kd
+                    )
+
+                    duties = self.apply_close_sync(
+                        duties,
+                        self.close_targets
+                    )
+
+                    grip_effort = int(self.target_force * 10)
+
+                    # keep full grip when explicitly locking
+                    print(f"LOCK: baseline={ {m: self.baseline_current.get(m,None) for m in [3,7,11]} } grip_effort={grip_effort}")
+
+                    for m in [3,7,11]:
+
+                        current_meas = abs(
+                            self.cur[m]
+                        )
+
+                        target_current = (
+                            self.baseline_current[m]
+                            + grip_effort
+                        )
+
+                        error = (
+                            target_current
+                            - current_meas
+                        )
+
+                        duty = (
+                            target_current
+                            + 1.0 * error
+                        )
+
+                        duties[m] = int(
+                            np.clip(
+                                duty,
+                                -900,
+                                900
+                            )
+                        )
+
+                # =========================
                 # CONTACT
                 # =========================
 
@@ -687,6 +817,12 @@ class GripperController:
                             time.time()
                         )
 
+                        self.ft_z_window.clear()
+                        self.ft_bias_ready = False
+                        self.ft_bias_z = 0.0
+                        self.ft_release_count = 0
+                        self.release_open_progress = 0.0
+
                         for m in [3,7,11]:
 
                             self.baseline_current[m] = (
@@ -702,6 +838,33 @@ class GripperController:
                 # =========================
 
                 elif self.phase == "force":
+
+                    force_elapsed = time.time() - self.force_start_time
+
+                    ft_window_ready = (
+                        len(self.ft_z_window)
+                        >= FT_RELEASE_WINDOW_SAMPLES
+                    )
+
+                    ft_avg_z = float(
+                        np.mean(self.ft_z_window)
+                    ) if ft_window_ready else self.ft_z
+
+                    if (
+                        force_elapsed >= FT_RELEASE_SETTLE_TIME
+                        and ft_window_ready
+                        and not self.ft_bias_ready
+                    ):
+
+                        self.ft_bias_z = ft_avg_z
+                        self.ft_bias_ready = True
+                        self.ft_release_count = 0
+                        self.ft_monitor_last_print_time = 0.0
+                        self.ft_monitor_last_rel_z = None
+
+                        print(
+                            f"FT REBIASED: z0={self.ft_bias_z:+.3f}"
+                        )
 
                     self.status = (
                         f"FORCE "
@@ -757,37 +920,129 @@ class GripperController:
                             )
                         )
 
-                    # =========================
-                    # RELEASE DETECTION
-                    # =========================
+                    if force_elapsed < FT_RELEASE_SETTLE_TIME or not self.ft_bias_ready:
 
-                    avg_vel = np.mean([
-                        abs(velocities[m])
-                        for m in [4,8,12]
-                    ])
-
-                    t_since_force = (
-                        time.time()
-                        - self.force_start_time
-                    )
-
-                    ready_to_release = (
-                        t_since_force > 4.0
-                    )
-
-                    if (
-                        ready_to_release
-                        and avg_vel > 50
-                        and not self.release_triggered
-                    ):
-
-                        print(
-                            "PULL DETECTED"
+                        self.status = (
+                            f"FORCE SETTLING "
+                            f"({FT_RELEASE_SETTLE_TIME - force_elapsed:.1f}s)"
                         )
 
-                        self.phase = "release"
+                        self.ft_release_count = 0
 
-                        self.release_triggered = True
+                    else:
+
+                        self.status = (
+                            f"FORCE MONITOR "
+                            f"({self.target_force:.1f})"
+                        )
+
+                        # =========================
+                        # RELEASE DETECTION (FT Z)
+                        # =========================
+
+                        ft_rel_z = self.ft_z - self.ft_bias_z
+                        ft_prev_rel_z = self.ft_prev_z - self.ft_bias_z
+
+                        ft_avg_rel_z = ft_avg_z - self.ft_bias_z
+
+                        # choose threshold: static 1N after rebias, otherwise adaptive
+                        active_thresh = (
+                            FT_RELEASE_STATIC_THRESH
+                            if self.ft_bias_ready
+                            else FT_RELEASE_FORCE_THRESH
+                        )
+
+                        now_monitor = time.time()
+                        dz_rel = 0.0
+
+                        if self.ft_monitor_last_rel_z is not None:
+                            dz_rel = ft_rel_z - self.ft_monitor_last_rel_z
+
+                        if (
+                            self.ft_monitor_last_rel_z is None
+                            or abs(dz_rel) >= FT_MONITOR_DELTA_THRESH
+                            or (
+                                now_monitor - self.ft_monitor_last_print_time
+                            ) >= FT_MONITOR_PRINT_INTERVAL
+                        ):
+
+                            print(
+                                f"FT MONITOR z={ft_rel_z:+.3f} "
+                                f"dz={dz_rel:+.3f} avg={ft_avg_rel_z:+.3f}"
+                            )
+
+                            self.ft_monitor_last_print_time = now_monitor
+                            self.ft_monitor_last_rel_z = ft_rel_z
+
+                        # Immediate positive open trigger (post-rebias)
+                        if self.ft_bias_ready and ft_rel_z >= FT_RELEASE_POS_OPEN_THRESH:
+
+                            print(
+                                f"FT POSITIVE OPEN TRIGGER: z={ft_rel_z:+.3f} >= {FT_RELEASE_POS_OPEN_THRESH:.3f}"
+                            )
+
+                            self.release_open_progress = 1.0
+                            self.phase = "release"
+                            self.release_triggered = True
+
+                        gripper_speed = float(
+                            np.mean([
+                                abs(velocities[m])
+                                for m in range(1, 13)
+                            ])
+                        )
+
+                        if FT_RELEASE_ALLOW_BOTH_SIGNS:
+
+                            ft_rising = (
+                                ft_window_ready
+                                and gripper_speed < FT_RELEASE_STATIONARY_VEL_THRESH
+                                and abs(ft_avg_rel_z) > active_thresh
+                                and abs(ft_rel_z) > active_thresh
+                                and abs(ft_rel_z - ft_prev_rel_z) >= FT_RELEASE_SLOPE_THRESH
+                            )
+
+                        else:
+
+                            ft_rising = (
+                                ft_window_ready
+                                and gripper_speed < FT_RELEASE_STATIONARY_VEL_THRESH
+                                and ft_avg_rel_z < -active_thresh
+                                and ft_rel_z < -active_thresh
+                                and (ft_rel_z - ft_prev_rel_z) <= -FT_RELEASE_SLOPE_THRESH
+                            )
+
+                        if ft_rising:
+
+                            self.ft_release_count += 1
+
+                        else:
+
+                            self.ft_release_count = 0
+
+                        if (
+                            self.ft_release_count >= FT_RELEASE_CONFIRM_SAMPLES
+                            and not self.release_triggered
+                        ):
+
+                            pull_info = None
+
+                            if FT_RELEASE_ALLOW_BOTH_SIGNS:
+
+                                pull_amount = max(0.0, abs(ft_rel_z) - active_thresh)
+
+                            else:
+
+                                pull_amount = max(0.0, (-ft_rel_z) - active_thresh)
+
+                            print(
+                                f"FT RELEASE DETECTED: z={ft_rel_z:+.3f} avg={ft_avg_rel_z:+.3f} "
+                                f"speed={gripper_speed:.2f} pull={pull_amount:.3f} thresh={active_thresh:.3f}"
+                            )
+
+                            self.phase = "release"
+
+                            self.release_triggered = True
 
                 # =========================
                 # RELEASE
@@ -799,17 +1054,84 @@ class GripperController:
 
                 elif self.phase == "release":
 
-                    self.status = "RELEASE"
+                    ft_rel_z = self.ft_z - self.ft_bias_z
 
-                    duties = self.pd_control(
-                        self.open_targets,
-                        dt
+                    # use static threshold post-rebias to define pull amount
+                    active_thresh = (
+                        FT_RELEASE_STATIC_THRESH
+                        if self.ft_bias_ready
+                        else FT_RELEASE_FORCE_THRESH
                     )
 
-                    # add opening bias
+                    if FT_RELEASE_ALLOW_BOTH_SIGNS:
+
+                        pull_force = max(
+                            0.0,
+                            abs(ft_rel_z) - active_thresh
+                        )
+
+                    else:
+
+                        pull_force = max(
+                            0.0,
+                            (-ft_rel_z) - active_thresh
+                        )
+
+                    desired_progress = float(
+                        np.clip(
+                            pull_force * FT_OPEN_FORCE_GAIN,
+                            0.0,
+                            1.0
+                        )
+                    )
+
+                    self.release_open_progress = max(
+                        self.release_open_progress,
+                        desired_progress
+                    )
+
+                    print(
+                        f"RELEASE PHASE: z={ft_rel_z:+.3f} pull={pull_force:.3f} "
+                        f"desired={desired_progress:.3f} prog={self.release_open_progress:.3f}"
+                    )
+
+                    self.status = (
+                        f"RELEASE Z={ft_rel_z:+.2f} "
+                        f"OPEN={self.release_open_progress:.2f}"
+                    )
+
+                    release_targets = {}
+
+                    for m in range(1, 13):
+
+                        release_targets[m] = int(
+                            round(
+                                self.close_targets[m]
+                                + self.release_open_progress
+                                * (
+                                    self.open_targets[m]
+                                    - self.close_targets[m]
+                                )
+                            )
+                        )
+
+                    duties = self.pd_control(
+                        release_targets,
+                        dt,
+                        kp=CLOSE_Kp,
+                        kd=CLOSE_Kd
+                    )
+
+                    duties = self.apply_close_sync(
+                        duties,
+                        release_targets
+                    )
+
                     for m in [3,7,11]:
 
-                        duties[m] -= 150
+                        duties[m] -= int(
+                            150 * self.release_open_progress
+                        )
 
                     # clamp AFTER modification
                     for m in duties:
@@ -828,13 +1150,13 @@ class GripperController:
                     for m in [3,4,7,8,11,12]:
 
                         if abs(
-                            self.open_targets[m]
+                            release_targets[m]
                             - self.pos[m]
                         ) > 100:
 
                             opened = False
 
-                    if opened:
+                    if opened and self.release_open_progress >= 0.95:
 
                         print("OPEN COMPLETE")
 
@@ -858,7 +1180,11 @@ class GripperController:
                 # =========================
 
                 self.send_duties(duties)
-                self.publish_joint_state(velocities)
+
+                try:
+                    self.publish_joint_state(velocities)
+                except Exception:
+                    pass
 
                 self.prev_pos = self.pos.copy()
 
@@ -892,15 +1218,46 @@ class GripperController:
 
                 time.sleep(0.05)
 
-            self.sock.close()
+            if self.sock is not None:
 
-            if self.joint_state_topic is not None:
+                self.sock.close()
 
-                self.joint_state_topic.unadvertise()
+            try:
 
-            if self.ros_client is not None:
+                if hasattr(self, '_ros_executor') and self._ros_executor is not None:
 
-                self.ros_client.terminate()
+                    try:
+
+                        self._ros_executor.shutdown()
+
+                    except:
+
+                        pass
+
+                if hasattr(self, '_ros_node') and self._ros_node is not None:
+
+                    try:
+
+                        self._ros_executor.remove_node(self._ros_node)
+                        self._ros_node.destroy_node()
+
+                    except:
+
+                        pass
+
+                if hasattr(self, '_rclpy') and self._rclpy is not None:
+
+                    try:
+
+                        self._rclpy.shutdown()
+
+                    except:
+
+                        pass
+
+            except Exception:
+
+                pass
 
         except:
             pass
@@ -967,6 +1324,10 @@ def close_pressed():
 
     controller.set_mode("handover")
 
+def lock_pressed():
+
+    controller.set_mode("lock")
+
 def delayed_close_pressed():
 
     controller.set_mode("delay_close")
@@ -1026,6 +1387,14 @@ btn_close = ttk.Button(
 )
 
 btn_close.pack(pady=10)
+
+btn_close_lock = ttk.Button(
+    root,
+    text="LOCK POSITION",
+    command=lock_pressed
+)
+
+btn_close_lock.pack(pady=10)
 
 btn_delayed_close = ttk.Button(
     root,
