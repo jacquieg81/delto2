@@ -193,6 +193,7 @@ class GripperApp:
         self.hand_near_count = 0
         self.hand_far_count = 0
         self.manual_mode = None
+        self.grabbed = False
 
         # AUTO state machine
         self.auto_phase = "idle"
@@ -421,7 +422,8 @@ class GripperApp:
 
         self.hand_xyz = (0, 0, payload.get("z_mm", None))
         self.hand_distance = payload.get("z_mm", None)
-        print(f"Hand update: xyz={self.hand_xyz} distance={self.hand_distance}")
+        self.grabbed = payload.get("grabbed", False)
+        # print(f"Gripped update: {self.grabbed}")
 
     def _ft_cb(self, msg):
         try:
@@ -619,7 +621,9 @@ class GripperApp:
                     self.hand_distance is not None
                     and self.hand_distance <= self.hand_near_thresh
                 )
-                green_now = hand_near and force_detected
+                hand_near = self.grabbed
+                green_now = hand_near #and force_detected
+                print("green?: ", green_now)
 
                 if not green_now:
                     self.auto_green_latched = False
@@ -746,6 +750,7 @@ class GripperApp:
                         else:
                             self._set_status("AUTO-REBIASING")
                         time.sleep(CONTROL_DT)
+                        self.auto_phase = "wait_force"
                         continue
 
                     # -- WAIT_FORCE phase: hold object; loosen as hand approaches; release on FT+hand --
@@ -758,12 +763,12 @@ class GripperApp:
                         # Scale down grip duty as hand gets closer, same as legacy loosen logic.
                         # proximity=0 at hand_near_thresh, proximity=1 at distance=0.
                         if hand_near:
-                            proximity = 1.0 - float(np.clip(
-                                self.hand_distance / max(self.hand_near_thresh, 1e-6), 0.0, 1.0
-                            ))
-                            # duty_scale goes from 1.0 (hand at threshold) down to
-                            # LOOSEN_DUTY_SCALE (hand right on object)
-                            duty_scale = 1.0 - proximity * (1.0 - LOOSEN_DUTY_SCALE)
+                            # proximity = 1.0 - float(np.clip(
+                            #     self.hand_distance / max(self.hand_near_thresh, 1e-6), 0.0, 1.0
+                            # ))
+                            # # duty_scale goes from 1.0 (hand at threshold) down to
+                            # # LOOSEN_DUTY_SCALE (hand right on object)
+                            # duty_scale = 1.0 - proximity * (1.0 - LOOSEN_DUTY_SCALE)
                             duty_scale = 1 # DELETE THIS LINE!!!!!!!!
                             for m in [3, 7, 11]:
                                 if m in (self.contact_positions or {}):
@@ -829,9 +834,9 @@ class GripperApp:
                 elif hand_near and self.hand_near_count >= HAND_CONFIRM_SAMPLES:
                     self.grip_state = hand_state
                     target_pose = hand_targets
-                    self._set_status(
-                        f"{self.grip_state.upper()} hand={self.hand_distance:.3f} ft={ft_rel_z:+.3f}"
-                    )
+                    # self._set_status(
+                    #     f"{self.grip_state.upper()} hand={self.hand_distance:.3f} ft={ft_rel_z:+.3f}"
+                    # )
                 else:
                     self.grip_state = "regrip" if self.hand_far_count >= HAND_CONFIRM_SAMPLES else "tight"
                     target_pose = self.tight_targets.copy()
@@ -1067,10 +1072,11 @@ class GripperGUI:
             else self.app.ft_z
         )
         force_detected = abs(ft_rel_z) >= self.app.ft_force_release_thresh
+        grabbed = bool(self.app.grabbed)
 
-        if hand_near and force_detected:
+        if grabbed and force_detected:
             self._set_background("#3cb371")
-        elif hand_near:
+        elif grabbed:
             self._set_background("#f5d742")
         elif force_detected:
             self._set_background("#5b8ff9")
